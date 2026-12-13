@@ -1,775 +1,729 @@
-// Lantern Maze — a maze of light.
-// Original game, written for make.fun's "Make the best maze game" bounty.
-// Static files only: no network, no assets, no clock in world generation.
-// Keyboard (arrows / WASD) and mouse (click a lit cell to walk there).
-// A run is timed and counted: time, moves and embers, across 5 levels.
+'use strict';
+/*
+ * Lantern Maze — carry a lantern through five dark mazes.
+ * Fog of war: only cells your light has touched are drawn, and the minimap
+ * fills in as you explore. Three embers on each level unlock the golden
+ * portal. Every run is timed and counted (clock, moves, embers).
+ * Move with arrow keys / WASD, or click a lit cell and walk there (BFS).
+ * P pause, R restart level, M sound. No assets, no network.
+ */
 
-(function () {
-  'use strict';
+const LEVELS = [
+  { name: 'First Light', cols: 15, rows: 11, seed: 1201 },
+  { name: 'Ember Halls', cols: 19, rows: 13, seed: 2407 },
+  { name: 'The Long Dark', cols: 23, rows: 15, seed: 3613 },
+  { name: 'Thicket of Lamps', cols: 27, rows: 17, seed: 4817 },
+  { name: 'The Deep Maze', cols: 31, rows: 19, seed: 6029 },
+];
+const EMBERS_PER_LEVEL = 3;
+const LIGHT_RADIUS = 3.4;
+const BEST_KEY = 'lantern-maze-best-v1';
 
-  // ------------------------------------------------------------------ utils
-  /** Deterministic PRNG (mulberry32): the same seed always builds the same maze. */
-  function mulberry32(seed) {
-    let a = seed >>> 0;
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  function fmtTime(totalSeconds) {
-    const m = Math.floor(totalSeconds / 60);
-    const s = Math.floor(totalSeconds % 60);
-    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
-  }
-
-  function el(id) { return document.getElementById(id); }
-
-  // ------------------------------------------------------------------ audio
-  // Tiny WebAudio synth: no audio files, everything is an oscillator blip.
-  const Sound = {
-    ctx: null, on: true,
-    ensure: function () {
-      if (!this.ctx) {
-        try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { this.ctx = null; }
-      }
-      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
-    },
-    tone: function (freq, dur, type, vol, when) {
-      if (!this.on || !this.ctx) return;
-      const t0 = this.ctx.currentTime + (when || 0);
-      const o = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      o.type = type || 'sine';
-      o.frequency.setValueAtTime(freq, t0);
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.exponentialRampToValueAtTime(vol || 0.12, t0 + 0.015);
-      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-      o.connect(g); g.connect(this.ctx.destination);
-      o.start(t0); o.stop(t0 + dur + 0.05);
-    },
-    step: function () { this.tone(190 + Math.random() * 30, 0.06, 'triangle', 0.05); },
-    blocked: function () { this.tone(90, 0.09, 'square', 0.05); },
-    ember: function () { this.tone(660, 0.12, 'sine', 0.12); this.tone(990, 0.18, 'sine', 0.10, 0.09); },
-    unlock: function () { [523, 659, 784, 1047].forEach(function (f, i) { Sound.tone(f, 0.16, 'sine', 0.11, i * 0.08); }); },
-    win: function () { [523, 659, 784, 1047, 1319].forEach(function (f, i) { Sound.tone(f, 0.22, 'triangle', 0.11, i * 0.11); }); },
-    level: function () { [392, 523, 659].forEach(function (f, i) { Sound.tone(f, 0.15, 'sine', 0.10, i * 0.09); }); }
+// Deterministic PRNG so every run walks the same five mazes.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
 
-  // ------------------------------------------------------------------ maze
-  // Walls per cell as a bitmask: N=1, E=2, S=4, W=8. Recursive backtracker.
-  var N = 1, E = 2, S = 4, W = 8;
-  var DX = [0, 1, 0, -1], DY = [-1, 0, 1, 0];
-  var WALL = [N, E, S, W], OPP = [S, W, N, E];
-
-  function generateMaze(cols, rows, rand) {
-    const walls = [];
-    for (let y = 0; y < rows; y++) { walls.push(new Array(cols).fill(N | E | S | W)); }
-    const seen = [];
-    for (let y = 0; y < rows; y++) { seen.push(new Array(cols).fill(false)); }
-    const stack = [[0, 0]];
-    seen[0][0] = true;
-    while (stack.length) {
-      const top = stack[stack.length - 1];
-      const x = top[0], y = top[1];
-      const dirs = [0, 1, 2, 3].sort(function () { return rand() - 0.5; });
-      let moved = false;
-      for (let i = 0; i < 4; i++) {
-        const d = dirs[i];
-        const nx = x + DX[d], ny = y + DY[d];
-        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows || seen[ny][nx]) continue;
-        walls[y][x] &= ~WALL[d];
-        walls[ny][nx] &= ~OPP[d];
-        seen[ny][nx] = true;
-        stack.push([nx, ny]);
-        moved = true;
-        break;
-      }
-      if (!moved) stack.pop();
+// Recursive-backtracker maze. Cells carry wall flags N/E/S/W.
+function generateMaze(cols, rows, seed) {
+  const rand = mulberry32(seed);
+  const cells = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      cells.push({ x, y, walls: [true, true, true, true], seen: false });
     }
-    return walls;
   }
-
-  /** BFS distances from (sx, sy) through open passages. */
-  function bfs(cols, rows, walls, sx, sy) {
-    const dist = [];
-    for (let y = 0; y < rows; y++) { dist.push(new Array(cols).fill(-1)); }
-    const prev = [];
-    for (let y = 0; y < rows; y++) { prev.push(new Array(cols).fill(null)); }
-    const q = [[sx, sy]];
-    dist[sy][sx] = 0;
-    while (q.length) {
-      const cur = q.shift();
-      const x = cur[0], y = cur[1];
-      for (let d = 0; d < 4; d++) {
-        if (walls[y][x] & WALL[d]) continue;
-        const nx = x + DX[d], ny = y + DY[d];
-        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows || dist[ny][nx] >= 0) continue;
-        dist[ny][nx] = dist[y][x] + 1;
-        prev[ny][nx] = [x, y];
-        q.push([nx, ny]);
-      }
-    }
-    return { dist: dist, prev: prev };
-  }
-
-  function pathTo(prev, tx, ty) {
-    const path = [];
-    let cur = [tx, ty];
-    while (cur) { path.unshift(cur); cur = prev[cur[1]][cur[0]]; }
-    return path;
-  }
-
-  // ------------------------------------------------------------------ levels
-  var LEVELS = [
-    { name: 'First Light', cols: 15, rows: 11 },
-    { name: 'Ember Halls', cols: 19, rows: 13 },
-    { name: 'The Long Dark', cols: 23, rows: 15 },
-    { name: 'Thicket of Lamps', cols: 27, rows: 17 },
-    { name: 'The Deep Maze', cols: 31, rows: 19 }
+  const at = (x, y) => (x < 0 || y < 0 || x >= cols || y >= rows ? null : cells[y * cols + x]);
+  const dirs = [
+    { dx: 0, dy: -1, wall: 0, opposite: 2 },
+    { dx: 1, dy: 0, wall: 1, opposite: 3 },
+    { dx: 0, dy: 1, wall: 2, opposite: 0 },
+    { dx: -1, dy: 0, wall: 3, opposite: 1 },
   ];
-  var SEED_BASE = 20261212;
-  var REVEAL_RADIUS = 4.5;
+  const stack = [at(0, 0)];
+  stack[0].seen = true;
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    const options = dirs
+      .map((d) => ({ d, next: at(cur.x + d.dx, cur.y + d.dy) }))
+      .filter((o) => o.next && !o.next.seen);
+    if (options.length === 0) {
+      stack.pop();
+      continue;
+    }
+    const pick = options[Math.floor(rand() * options.length)];
+    cur.walls[pick.d.wall] = false;
+    pick.next.walls[pick.d.opposite] = false;
+    pick.next.seen = true;
+    stack.push(pick.next);
+  }
+  // Knock out a few extra walls so the maze has loops worth exploring.
+  const loops = Math.floor((cols * rows) / 28);
+  for (let i = 0; i < loops; i++) {
+    const cell = cells[Math.floor(rand() * cells.length)];
+    const d = dirs[Math.floor(rand() * dirs.length)];
+    const next = at(cell.x + d.dx, cell.y + d.dy);
+    if (next) {
+      cell.walls[d.wall] = false;
+      next.walls[d.opposite] = false;
+    }
+  }
+  for (const cell of cells) delete cell.seen;
+  return { cols, rows, cells, at };
+}
 
-  var state = {
-    levelIndex: 0,
-    seedBase: SEED_BASE,
-    cols: 0, rows: 0, walls: null,
-    cell: 30, ox: 0, oy: 0,
-    player: { x: 0, y: 0, px: 0, py: 0 },
-    exit: { x: 0, y: 0 },
-    embers: [],           // {x, y, taken}
-    explored: null,       // rows x cols bool
-    visited: null,        // rows x cols bool (trail)
-    queue: [],            // cells to walk, [[x,y], ...]
-    moving: false,
-    moves: 0,
-    seconds: 0,
-    timerOn: false,
-    timerId: null,
-    started: false,       // title dismissed
-    paused: false,
-    finished: false,      // all levels done
-    totalSeconds: 0,
-    totalMoves: 0,
-    totalEmbers: 0,
-    shot: null            // ?shot=title|play|exit|win — staged screenshot state
+function neighbours(maze, cell) {
+  const out = [];
+  const steps = [
+    { dx: 0, dy: -1, wall: 0 },
+    { dx: 1, dy: 0, wall: 1 },
+    { dx: 0, dy: 1, wall: 2 },
+    { dx: -1, dy: 0, wall: 3 },
+  ];
+  for (const s of steps) {
+    if (cell.walls[s.wall]) continue;
+    const next = maze.at(cell.x + s.dx, cell.y + s.dy);
+    if (next) out.push(next);
+  }
+  return out;
+}
+
+// BFS distances from a cell; also yields parents for click-to-walk paths.
+function bfs(maze, from) {
+  const dist = new Map([[from, 0]]);
+  const parent = new Map();
+  const queue = [from];
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    for (const next of neighbours(maze, cur)) {
+      if (dist.has(next)) continue;
+      dist.set(next, dist.get(cur) + 1);
+      parent.set(next, cur);
+      queue.push(next);
+    }
+  }
+  return { dist, parent };
+}
+
+function pathTo(parent, target) {
+  const path = [];
+  let cur = target;
+  while (cur) {
+    path.push(cur);
+    cur = parent.get(cur);
+  }
+  path.reverse();
+  path.shift(); // drop the cell we already stand on
+  return path;
+}
+
+// Embers sit at far dead ends: worth the detour, never on the direct route.
+function placeEmbers(maze, start, portal) {
+  const { dist } = bfs(maze, start);
+  const deadEnds = maze.cells.filter(
+    (c) => c !== start && c !== portal && neighbours(maze, c).length === 1,
+  );
+  deadEnds.sort((a, b) => dist.get(b) - dist.get(a));
+  const chosen = [];
+  for (const cell of deadEnds) {
+    if (chosen.length >= EMBERS_PER_LEVEL) break;
+    const farEnough = chosen.every(
+      (c) => Math.abs(c.x - cell.x) + Math.abs(c.y - cell.y) >= 5,
+    );
+    if (farEnough) chosen.push(cell);
+  }
+  // Fallback for tiny mazes: farthest cells of any shape.
+  if (chosen.length < EMBERS_PER_LEVEL) {
+    const rest = [...maze.cells]
+      .filter((c) => c !== start && c !== portal && !chosen.includes(c))
+      .sort((a, b) => dist.get(b) - dist.get(a));
+    while (chosen.length < EMBERS_PER_LEVEL && rest.length > 0) chosen.push(rest.shift());
+  }
+  return chosen.map((cell) => ({ cell, taken: false }));
+}
+
+// ---------------------------------------------------------------- state
+const board = document.getElementById('board');
+const ctx = board.getContext('2d');
+const minimap = document.getElementById('minimap');
+const mctx = minimap.getContext('2d');
+const hud = {
+  level: document.getElementById('hud-level'),
+  embers: document.getElementById('hud-embers'),
+  moves: document.getElementById('hud-moves'),
+  time: document.getElementById('hud-time'),
+  best: document.getElementById('hud-best'),
+};
+const overlay = document.getElementById('overlay');
+const overlayTitle = document.getElementById('overlay-title');
+const overlayText = document.getElementById('overlay-text');
+const overlayBtn = document.getElementById('overlay-btn');
+
+const game = {
+  phase: 'title', // title | playing | paused | level-done | won
+  levelIndex: 0,
+  maze: null,
+  player: { x: 0, y: 0 },
+  portal: null,
+  embers: [],
+  lit: new Set(),
+  moves: 0,
+  totalMoves: 0,
+  startedAt: 0,
+  elapsedBefore: 0,
+  walkQueue: [],
+  walkTimer: 0,
+  sound: true,
+  flash: 0,
+};
+
+function loadBest() {
+  try {
+    const raw = localStorage.getItem(BEST_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+function saveBest(record) {
+  try {
+    localStorage.setItem(BEST_KEY, JSON.stringify(record));
+  } catch {
+    /* private mode: best run simply is not kept */
+  }
+}
+function formatTime(ms) {
+  const total = Math.floor(ms / 1000);
+  const mm = String(Math.floor(total / 60)).padStart(2, '0');
+  const ss = String(total % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+function elapsedMs(now) {
+  if (game.phase !== 'playing') return game.elapsedBefore;
+  return game.elapsedBefore + (now - game.startedAt);
+}
+
+function startLevel(index) {
+  const spec = LEVELS[index];
+  game.levelIndex = index;
+  game.maze = generateMaze(spec.cols, spec.rows, spec.seed);
+  game.player = { x: 0, y: 0 };
+  game.portal = game.maze.at(spec.cols - 1, spec.rows - 1);
+  game.embers = placeEmbers(game.maze, game.maze.at(0, 0), game.portal);
+  game.lit = new Set();
+  game.moves = 0;
+  game.walkQueue = [];
+  lightAround();
+  updateHud(performance.now());
+}
+
+function lightAround() {
+  const { cols, rows } = game.maze;
+  const r = Math.ceil(LIGHT_RADIUS);
+  for (let y = game.player.y - r; y <= game.player.y + r; y++) {
+    for (let x = game.player.x - r; x <= game.player.x + r; x++) {
+      if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+      const d = Math.hypot(x - game.player.x, y - game.player.y);
+      if (d <= LIGHT_RADIUS) game.lit.add(y * cols + x);
+    }
+  }
+}
+
+function embersHeld() {
+  return game.embers.filter((e) => e.taken).length;
+}
+function portalOpen() {
+  return embersHeld() >= EMBERS_PER_LEVEL;
+}
+
+// ---------------------------------------------------------------- audio
+let audioCtx = null;
+function tone(freq, dur, type, gain, when) {
+  if (!game.sound) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const t = audioCtx.currentTime + (when || 0);
+    const osc = audioCtx.createOscillator();
+    const amp = audioCtx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    amp.gain.setValueAtTime(gain || 0.08, t);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(amp).connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  } catch {
+    /* no audio device: the maze is silent, not broken */
+  }
+}
+const sfx = {
+  step: () => tone(220, 0.05, 'triangle', 0.03),
+  bump: () => tone(90, 0.09, 'square', 0.04),
+  ember: () => { tone(880, 0.16, 'sine', 0.09); tone(1318, 0.22, 'sine', 0.07, 0.07); },
+  unlock: () => [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.24, 'sine', 0.08, i * 0.09)),
+  win: () => [523, 659, 784, 1046, 1318].forEach((f, i) => tone(f, 0.34, 'triangle', 0.09, i * 0.12)),
+};
+
+// ---------------------------------------------------------------- moves
+function tryStep(dx, dy) {
+  if (game.phase !== 'playing') return false;
+  const cell = game.maze.at(game.player.x, game.player.y);
+  const wall = dy === -1 ? 0 : dx === 1 ? 1 : dy === 1 ? 2 : 3;
+  if (cell.walls[wall]) {
+    sfx.bump();
+    return false;
+  }
+  game.player.x += dx;
+  game.player.y += dy;
+  game.moves += 1;
+  game.totalMoves += 1;
+  lightAround();
+  sfx.step();
+  collectEmber();
+  checkPortal();
+  updateHud(performance.now());
+  return true;
+}
+
+function collectEmber() {
+  for (const ember of game.embers) {
+    if (ember.taken) continue;
+    if (ember.cell.x === game.player.x && ember.cell.y === game.player.y) {
+      ember.taken = true;
+      game.flash = 1;
+      if (portalOpen()) sfx.unlock();
+      else sfx.ember();
+    }
+  }
+}
+
+function checkPortal() {
+  if (game.player.x !== game.portal.x || game.player.y !== game.portal.y) return;
+  if (!portalOpen()) return; // locked: the portal waits for its embers
+  game.elapsedBefore = elapsedMs(performance.now());
+  if (game.levelIndex + 1 >= LEVELS.length) {
+    game.phase = 'won';
+    sfx.win();
+    const record = { ms: game.elapsedBefore, moves: game.totalMoves };
+    const best = loadBest();
+    if (!best || record.ms < best.ms) saveBest(record);
+    showOverlay(
+      'All five mazes lit 🏮',
+      `You carried the lantern through every dark hall.\n` +
+        `Time ${formatTime(record.ms)} · ${record.moves} moves total.` +
+        (best && record.ms >= best.ms ? `\nBest run: ${formatTime(best.ms)}.` : '\nA new best run!'),
+      'Walk it again',
+    );
+  } else {
+    game.phase = 'level-done';
+    sfx.unlock();
+    const next = LEVELS[game.levelIndex + 1];
+    showOverlay(
+      `${LEVELS[game.levelIndex].name} — cleared`,
+      `${game.moves} moves on this level. Ahead: ${next.name}, ` +
+        `${next.cols}×${next.rows}, darker and longer.`,
+      `Enter ${next.name}`,
+    );
+  }
+  updateHud(performance.now());
+}
+
+function walkTo(cell) {
+  if (game.phase !== 'playing' || !cell) return;
+  const from = game.maze.at(game.player.x, game.player.y);
+  const { parent, dist } = bfs(game.maze, from);
+  if (!dist.has(cell)) return;
+  game.walkQueue = pathTo(parent, cell);
+  game.walkTimer = 0;
+}
+
+function drainQueue(dt) {
+  if (game.walkQueue.length === 0) return;
+  game.walkTimer -= dt;
+  if (game.walkTimer > 0) return;
+  game.walkTimer = 110; // ms per cell while auto-walking
+  const next = game.walkQueue.shift();
+  const dx = next.x - game.player.x;
+  const dy = next.y - game.player.y;
+  if (Math.abs(dx) + Math.abs(dy) !== 1 || !tryStep(dx, dy)) {
+    game.walkQueue = [];
+  }
+}
+
+// ---------------------------------------------------------------- render
+function cellSize() {
+  return Math.min(board.width / game.maze.cols, board.height / game.maze.rows);
+}
+function origin() {
+  const s = cellSize();
+  return {
+    s,
+    ox: (board.width - s * game.maze.cols) / 2,
+    oy: (board.height - s * game.maze.rows) / 2,
   };
+}
 
-  function buildLevel(index) {
-    const cfg = LEVELS[index];
-    const rand = mulberry32((state.seedBase + index * 7919) >>> 0);
-    state.levelIndex = index;
-    state.cols = cfg.cols; state.rows = cfg.rows;
-    state.walls = generateMaze(cfg.cols, cfg.rows, rand);
-    state.cell = Math.floor(Math.min(920 / cfg.cols, 600 / cfg.rows));
-    state.ox = Math.floor((960 - cfg.cols * state.cell) / 2);
-    state.oy = Math.floor((640 - cfg.rows * state.cell) / 2);
-    state.player = { x: 0, y: 0, px: 0, py: 0 };
-    state.exit = { x: cfg.cols - 1, y: cfg.rows - 1 };
-    state.explored = []; state.visited = [];
-    for (let y = 0; y < cfg.rows; y++) {
-      state.explored.push(new Array(cfg.cols).fill(false));
-      state.visited.push(new Array(cfg.cols).fill(false));
-    }
-    state.queue = [];
-    state.moving = false;
-    state.moves = 0;
-    state.seconds = 0;
-    state.paused = false;
-    // Embers: the three farthest dead-ends from the start, spread apart.
-    const res = bfs(cfg.cols, cfg.rows, state.walls, 0, 0);
-    const dead = [];
-    for (let y = 0; y < cfg.rows; y++) {
-      for (let x = 0; x < cfg.cols; x++) {
-        if (x === 0 && y === 0) continue;
-        if (x === state.exit.x && y === state.exit.y) continue;
-        let open = 0;
-        for (let d = 0; d < 4; d++) if (!(state.walls[y][x] & WALL[d])) open++;
-        if (open === 1) dead.push({ x: x, y: y, d: res.dist[y][x] });
-      }
-    }
-    dead.sort(function (a, b) { return b.d - a.d; });
-    state.embers = [];
-    for (let i = 0; i < dead.length && state.embers.length < 3; i++) {
-      const c = dead[i];
-      let far = true;
-      for (const e of state.embers) {
-        if (Math.abs(e.x - c.x) + Math.abs(e.y - c.y) < 5) { far = false; break; }
-      }
-      if (far) state.embers.push({ x: c.x, y: c.y, taken: false });
-    }
-    // Fallback: if the maze gave too few spread dead-ends, take the farthest cells.
-    for (let i = 0; i < dead.length && state.embers.length < 3; i++) {
-      const c = dead[i];
-      if (!state.embers.some(function (e) { return e.x === c.x && e.y === c.y; })) {
-        state.embers.push({ x: c.x, y: c.y, taken: false });
-      }
-    }
-    reveal();
-    state.visited[0][0] = true;
-    renderLevelList();
-    updateHud();
-    el('seed-note').textContent = 'Maze ' + (index + 1) + ' · ' + cfg.name + ' · ' + cfg.cols + '×' + cfg.rows;
-  }
+function drawBoard(now) {
+  const { s, ox, oy } = origin();
+  const { cols, rows, cells } = game.maze;
+  ctx.fillStyle = '#0d0a18';
+  ctx.fillRect(0, 0, board.width, board.height);
 
-  function embersLeft() {
-    return state.embers.filter(function (e) { return !e.taken; }).length;
-  }
-
-  function reveal() {
-    const px = state.player.x, py = state.player.y;
-    for (let y = 0; y < state.rows; y++) {
-      for (let x = 0; x < state.cols; x++) {
-        const dx = x - px, dy = y - py;
-        if (Math.sqrt(dx * dx + dy * dy) <= REVEAL_RADIUS) state.explored[y][x] = true;
-      }
+  // Floors: lit cells glow warm, explored cells stay dim, the rest is dark.
+  for (const cell of cells) {
+    const key = cell.y * cols + cell.x;
+    const d = Math.hypot(cell.x - game.player.x, cell.y - game.player.y);
+    const px = ox + cell.x * s;
+    const py = oy + cell.y * s;
+    if (d <= LIGHT_RADIUS) {
+      const warm = 1 - d / (LIGHT_RADIUS + 1);
+      ctx.fillStyle = `rgb(${58 + warm * 74}, ${44 + warm * 52}, ${30 + warm * 22})`;
+      ctx.fillRect(px, py, s, s);
+    } else if (game.lit.has(key)) {
+      ctx.fillStyle = '#241c33';
+      ctx.fillRect(px, py, s, s);
     }
   }
 
-  // ------------------------------------------------------------------ flow
-  function startTimer() {
-    if (state.timerOn || state.shot) return;
-    state.timerOn = true;
-    state.timerId = setInterval(function () {
-      if (!state.paused && state.started && !state.finished) {
-        state.seconds += 1;
-        updateHud();
-      }
-    }, 1000);
+  // Portal: grey and chained until the embers open it, then golden.
+  const portalPx = ox + (game.portal.x + 0.5) * s;
+  const portalPy = oy + (game.portal.y + 0.5) * s;
+  const portalLit = game.lit.has(game.portal.y * cols + game.portal.x);
+  if (portalLit || game.phase === 'title') {
+    const pulse = 0.75 + 0.25 * Math.sin(now / 320);
+    ctx.beginPath();
+    ctx.arc(portalPx, portalPy, s * 0.34 * pulse, 0, Math.PI * 2);
+    ctx.fillStyle = portalOpen() ? '#ffcf5c' : '#5a5170';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(portalPx, portalPy, s * 0.2, 0, Math.PI * 2);
+    ctx.fillStyle = portalOpen() ? '#fff3cf' : '#37304d';
+    ctx.fill();
+    ctx.font = `${Math.max(11, s * 0.34)}px Georgia, serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(portalOpen() ? '✦' : '🔒', portalPx, portalPy - s * 0.46);
   }
 
-  function stopTimer() {
-    state.timerOn = false;
-    if (state.timerId) { clearInterval(state.timerId); state.timerId = null; }
+  // Embers: little flames waiting at the dead ends.
+  for (const ember of game.embers) {
+    if (ember.taken) continue;
+    const key = ember.cell.y * cols + ember.cell.x;
+    if (!game.lit.has(key) && game.phase !== 'title') continue;
+    const ex = ox + (ember.cell.x + 0.5) * s;
+    const ey = oy + (ember.cell.y + 0.5) * s;
+    const flicker = 0.85 + 0.3 * Math.sin(now / 130 + ember.cell.x * 7 + ember.cell.y * 3);
+    const glow = ctx.createRadialGradient(ex, ey, 0, ex, ey, s * 0.85);
+    glow.addColorStop(0, 'rgba(255,154,60,0.55)');
+    glow.addColorStop(1, 'rgba(255,154,60,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(ex - s, ey - s, s * 2, s * 2);
+    ctx.beginPath();
+    ctx.arc(ex, ey, s * 0.16 * flicker, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffb347';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(ex, ey - s * 0.05, s * 0.08 * flicker, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff0c4';
+    ctx.fill();
   }
 
-  function tryStep(dx, dy) {
-    if (!state.started || state.paused || state.finished) return;
-    if (state.moving) { state.queue.push([state.player.x + dx, state.player.y + dy]); return; }
-    const x = state.player.x, y = state.player.y;
-    const d = dx === 1 ? 1 : dx === -1 ? 3 : dy === 1 ? 2 : 0;
-    if (state.walls[y][x] & WALL[d]) { Sound.blocked(); return; }
-    walkTo(x + dx, y + dy);
+  // Walls of every explored cell, drawn as glowing stone edges.
+  ctx.lineCap = 'round';
+  for (const cell of cells) {
+    const key = cell.y * cols + cell.x;
+    if (!game.lit.has(key) && game.phase !== 'title') continue;
+    const d = Math.hypot(cell.x - game.player.x, cell.y - game.player.y);
+    const near = Math.max(0, 1 - d / (LIGHT_RADIUS + 2.5));
+    ctx.strokeStyle = `rgba(${150 + near * 90}, ${118 + near * 70}, ${196}, ${0.45 + near * 0.55})`;
+    ctx.lineWidth = Math.max(2, s * 0.14);
+    const px = ox + cell.x * s;
+    const py = oy + cell.y * s;
+    ctx.beginPath();
+    if (cell.walls[0]) { ctx.moveTo(px, py); ctx.lineTo(px + s, py); }
+    if (cell.walls[1]) { ctx.moveTo(px + s, py); ctx.lineTo(px + s, py + s); }
+    if (cell.walls[2]) { ctx.moveTo(px, py + s); ctx.lineTo(px + s, py + s); }
+    if (cell.walls[3]) { ctx.moveTo(px, py); ctx.lineTo(px, py + s); }
+    ctx.stroke();
   }
 
-  function walkTo(nx, ny) {
-    state.moving = true;
-    const from = { x: state.player.px, y: state.player.py };
-    state.player.x = nx; state.player.y = ny;
-    state.moves += 1;
-    state.visited[ny][nx] = true;
-    reveal();
-    Sound.step();
-    animateMove(from, nx, ny);
-  }
+  // The lantern bearer.
+  const px = ox + (game.player.x + 0.5) * s;
+  const py = oy + (game.player.y + 0.5) * s;
+  const halo = ctx.createRadialGradient(px, py, 0, px, py, s * (LIGHT_RADIUS + 0.6));
+  halo.addColorStop(0, 'rgba(255,205,110,0.34)');
+  halo.addColorStop(0.55, 'rgba(255,180,80,0.13)');
+  halo.addColorStop(1, 'rgba(255,180,80,0)');
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, board.width, board.height);
+  ctx.beginPath();
+  ctx.arc(px, py, s * 0.3, 0, Math.PI * 2);
+  ctx.fillStyle = '#2c2145';
+  ctx.fill();
+  ctx.strokeStyle = '#ffcf5c';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.font = `${Math.max(13, s * 0.52)}px Georgia, serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('🏮', px, py + 1);
 
-  function animateMove(from, nx, ny) {
-    const start = performance.now();
-    const dur = 130;
-    const sx = from.x, sy = from.y;
-    function frame(now) {
-      const t = Math.min(1, (now - start) / dur);
-      const ease = t * (2 - t);
-      state.player.px = sx + (nx - sx) * ease;
-      state.player.py = sy + (ny - sy) * ease;
-      if (t < 1) { requestAnimationFrame(frame); return; }
-      state.player.px = nx; state.player.py = ny;
-      state.moving = false;
-      afterArrive();
-      drainQueue();
-    }
-    requestAnimationFrame(frame);
+  if (game.flash > 0) {
+    ctx.fillStyle = `rgba(255,190,90,${game.flash * 0.16})`;
+    ctx.fillRect(0, 0, board.width, board.height);
   }
+  void rows;
+}
 
-  /** Walk the next queued cell (click-to-walk path), if it is adjacent. */
-  function drainQueue() {
-    if (!state.queue.length || state.moving) return;
-    const next = state.queue.shift();
-    const dx = next[0] - state.player.x, dy = next[1] - state.player.y;
-    if (Math.abs(dx) + Math.abs(dy) !== 1) { state.queue = []; return; }
-    walkTo(next[0], next[1]);
+function drawMinimap() {
+  const { cols, rows, cells } = game.maze;
+  const s = Math.min(minimap.width / cols, minimap.height / rows);
+  const ox = (minimap.width - s * cols) / 2;
+  const oy = (minimap.height - s * rows) / 2;
+  mctx.fillStyle = '#0d0a18';
+  mctx.fillRect(0, 0, minimap.width, minimap.height);
+  for (const cell of cells) {
+    const key = cell.y * cols + cell.x;
+    if (!game.lit.has(key) && game.phase !== 'title') continue;
+    mctx.fillStyle = '#3a2f52';
+    mctx.fillRect(ox + cell.x * s, oy + cell.y * s, Math.ceil(s), Math.ceil(s));
   }
-
-  function afterArrive() {
-    const x = state.player.x, y = state.player.y;
-    for (const e of state.embers) {
-      if (!e.taken && e.x === x && e.y === y) {
-        e.taken = true;
-        state.totalEmbers += 1;
-        Sound.ember();
-        if (embersLeft() === 0) {
-          Sound.unlock();
-          toast('The portal is open — find the golden gate!');
-        } else {
-          toast('Ember ' + (3 - embersLeft()) + ' of 3 — ' + embersLeft() + ' to go');
-        }
-        updateHud();
-      }
-    }
-    if (x === state.exit.x && y === state.exit.y) {
-      if (embersLeft() === 0) levelComplete();
-      else {
-        Sound.blocked();
-        toast('The portal is locked — ' + embersLeft() + ' ember' + (embersLeft() > 1 ? 's' : '') + ' still missing');
-      }
-    }
+  for (const ember of game.embers) {
+    if (ember.taken) continue;
+    if (!game.lit.has(ember.cell.y * cols + ember.cell.x)) continue;
+    mctx.fillStyle = '#ff9a3c';
+    mctx.beginPath();
+    mctx.arc(ox + (ember.cell.x + 0.5) * s, oy + (ember.cell.y + 0.5) * s, Math.max(2, s * 0.3), 0, Math.PI * 2);
+    mctx.fill();
   }
-
-  function levelComplete() {
-    stopTimer();
-    state.totalSeconds += state.seconds;
-    state.totalMoves += state.moves;
-    Sound.level();
-    if (state.levelIndex + 1 >= LEVELS.length) {
-      state.finished = true;
-      saveBest();
-      showWin();
-    } else {
-      showLevelComplete();
-    }
-    renderLevelList();
+  if (game.lit.has(game.portal.y * cols + game.portal.x) || game.phase === 'title') {
+    mctx.fillStyle = portalOpen() ? '#ffcf5c' : '#7a6f96';
+    mctx.beginPath();
+    mctx.arc(ox + (game.portal.x + 0.5) * s, oy + (game.portal.y + 0.5) * s, Math.max(2.5, s * 0.36), 0, Math.PI * 2);
+    mctx.fill();
   }
+  mctx.fillStyle = '#fff3cf';
+  mctx.beginPath();
+  mctx.arc(ox + (game.player.x + 0.5) * s, oy + (game.player.y + 0.5) * s, Math.max(2.5, s * 0.34), 0, Math.PI * 2);
+  mctx.fill();
+}
 
-  function nextLevel() {
+function updateHud(now) {
+  hud.level.textContent = `${game.levelIndex + 1} / ${LEVELS.length}`;
+  const held = embersHeld();
+  hud.embers.textContent = Array.from(
+    { length: EMBERS_PER_LEVEL },
+    (_, i) => (i < held ? '🔥' : '○'),
+  ).join(' ');
+  hud.moves.textContent = String(game.moves);
+  hud.time.textContent = formatTime(elapsedMs(now));
+  const best = loadBest();
+  hud.best.textContent = best ? formatTime(best.ms) : '—';
+}
+
+// ---------------------------------------------------------------- flow
+function showOverlay(title, text, buttonLabel) {
+  overlayTitle.textContent = title;
+  overlayText.textContent = text;
+  overlayBtn.textContent = buttonLabel;
+  overlay.classList.remove('hidden');
+}
+function hideOverlay() {
+  overlay.classList.add('hidden');
+}
+
+function beginRun() {
+  game.totalMoves = 0;
+  game.elapsedBefore = 0;
+  startLevel(0);
+  game.phase = 'playing';
+  game.startedAt = performance.now();
+  hideOverlay();
+  updateHud(game.startedAt);
+}
+
+overlayBtn.addEventListener('click', () => {
+  if (game.phase === 'title' || game.phase === 'won') {
+    beginRun();
+  } else if (game.phase === 'level-done') {
+    startLevel(game.levelIndex + 1);
+    game.phase = 'playing';
+    game.startedAt = performance.now();
     hideOverlay();
-    buildLevel(state.levelIndex + 1);
-    state.seconds = 0;
-    updateHud();
-    startTimer();
+  } else if (game.phase === 'paused') {
+    resume();
   }
+});
 
-  function restartLevel() {
-    hideOverlay();
-    const idx = state.levelIndex;
-    buildLevel(idx);
-    updateHud();
-    startTimer();
+function pause() {
+  if (game.phase !== 'playing') return;
+  game.elapsedBefore = elapsedMs(performance.now());
+  game.phase = 'paused';
+  document.getElementById('btn-pause').textContent = 'Resume';
+  showOverlay('Paused', 'The lantern waits. The dark is patient.', 'Resume');
+}
+function resume() {
+  if (game.phase !== 'paused') return;
+  game.phase = 'playing';
+  game.startedAt = performance.now();
+  document.getElementById('btn-pause').textContent = 'Pause';
+  hideOverlay();
+}
+
+document.getElementById('btn-pause').addEventListener('click', () => {
+  if (game.phase === 'paused') resume();
+  else pause();
+});
+document.getElementById('btn-restart').addEventListener('click', () => {
+  if (game.phase === 'title') return;
+  const keepElapsed = elapsedMs(performance.now());
+  startLevel(game.levelIndex);
+  game.elapsedBefore = keepElapsed;
+  game.phase = 'playing';
+  game.startedAt = performance.now();
+  hideOverlay();
+});
+const soundBtn = document.getElementById('btn-sound');
+soundBtn.addEventListener('click', () => {
+  game.sound = !game.sound;
+  soundBtn.textContent = game.sound ? 'Sound: on' : 'Sound: off';
+});
+
+const KEY_DIRS = {
+  ArrowUp: [0, -1], KeyW: [0, -1],
+  ArrowRight: [1, 0], KeyD: [1, 0],
+  ArrowDown: [0, 1], KeyS: [0, 1],
+  ArrowLeft: [-1, 0], KeyA: [-1, 0],
+};
+window.addEventListener('keydown', (event) => {
+  if (event.code === 'KeyP') {
+    if (game.phase === 'paused') resume();
+    else pause();
+    return;
   }
-
-  function newMazes() {
-    state.seedBase = (state.seedBase + 1013904223) >>> 0;
-    state.finished = false;
-    state.totalSeconds = 0; state.totalMoves = 0; state.totalEmbers = 0;
-    hideOverlay();
-    buildLevel(0);
-    updateHud();
-    startTimer();
+  if (event.code === 'KeyM') {
+    soundBtn.click();
+    return;
   }
-
-  function saveBest() {
-    try {
-      const prev = JSON.parse(localStorage.getItem('lantern-maze-best') || 'null');
-      const cur = { seconds: state.totalSeconds, moves: state.totalMoves };
-      if (!prev || cur.seconds < prev.seconds) {
-        localStorage.setItem('lantern-maze-best', JSON.stringify(cur));
-      }
-      showBest();
-    } catch (e) { /* storage unavailable (file://): best times just show in-session */ }
+  if (event.code === 'KeyR' && game.phase !== 'title') {
+    document.getElementById('btn-restart').click();
+    return;
   }
+  const dir = KEY_DIRS[event.code];
+  if (!dir) return;
+  event.preventDefault();
+  game.walkQueue = [];
+  tryStep(dir[0], dir[1]);
+});
 
-  function showBest() {
-    try {
-      const best = JSON.parse(localStorage.getItem('lantern-maze-best') || 'null');
-      el('best').innerHTML = best
-        ? 'Best full run: <b>' + fmtTime(best.seconds) + '</b> in <b>' + best.moves + '</b> moves.'
-        : 'No finished run yet. Your best time is saved on this computer.';
-    } catch (e) { /* ignore */ }
+board.addEventListener('click', (event) => {
+  if (game.phase !== 'playing') return;
+  const rect = board.getBoundingClientRect();
+  const scaleX = board.width / rect.width;
+  const scaleY = board.height / rect.height;
+  const { s, ox, oy } = origin();
+  const cx = Math.floor(((event.clientX - rect.left) * scaleX - ox) / s);
+  const cy = Math.floor(((event.clientY - rect.top) * scaleY - oy) / s);
+  const cell = game.maze.at(cx, cy);
+  // Only walk to ground the lantern has already lit.
+  if (cell && game.lit.has(cy * game.maze.cols + cx)) walkTo(cell);
+});
+
+// ---------------------------------------------------------------- loop
+let lastFrame = performance.now();
+function frame(now) {
+  const dt = now - lastFrame;
+  lastFrame = now;
+  if (game.phase === 'playing') {
+    drainQueue(dt);
+    hud.time.textContent = formatTime(elapsedMs(now));
   }
+  if (game.flash > 0) game.flash = Math.max(0, game.flash - dt / 450);
+  drawBoard(now);
+  drawMinimap();
+  requestAnimationFrame(frame);
+}
 
-  // ------------------------------------------------------------------ input
-  function onKey(e) {
-    if (e.key === 'Enter' && !state.started) { beginGame(); return; }
-    if (!state.started) return;
-    const k = e.key.toLowerCase();
-    if (k === 'p') { togglePause(); return; }
-    if (k === 'r') { restartLevel(); return; }
-    if (k === 'm') { toggleSound(); return; }
-    const map = {
-      arrowup: [0, -1], w: [0, -1],
-      arrowdown: [0, 1], s: [0, 1],
-      arrowleft: [-1, 0], a: [-1, 0],
-      arrowright: [1, 0], d: [1, 0]
-    };
-    const mv = map[k];
-    if (mv) {
-      e.preventDefault();
-      Sound.ensure();
-      tryStep(mv[0], mv[1]);
-    }
-  }
-
-  function onClick(e) {
-    if (!state.started || state.paused || state.finished) return;
-    Sound.ensure();
-    const rect = el('board').getBoundingClientRect();
-    const mx = (e.clientX - rect.left) * (960 / rect.width);
-    const my = (e.clientY - rect.top) * (640 / rect.height);
-    const cx = Math.floor((mx - state.ox) / state.cell);
-    const cy = Math.floor((my - state.oy) / state.cell);
-    if (cx < 0 || cy < 0 || cx >= state.cols || cy >= state.rows) return;
-    if (!state.explored[cy][cx]) { toast('Too dark over there — walk closer first'); return; }
-    if (cx === state.player.x && cy === state.player.y) return;
-    const res = bfs(state.cols, state.rows, state.walls, state.player.x, state.player.y);
-    if (res.dist[cy][cx] < 0) return;
-    const path = pathTo(res.prev, cx, cy);
-    path.shift(); // current cell
-    state.queue = path;
-    stepQueue();
-  }
-
-  function stepQueue() {
-    if (state.moving) return;
-    drainQueue();
-  }
-
-  // ------------------------------------------------------------------ hud
-  function updateHud() {
-    el('hud-level').textContent = String(state.levelIndex + 1);
-    el('hud-time').textContent = fmtTime(state.seconds);
-    el('hud-moves').textContent = String(state.moves);
-    el('hud-embers').textContent = String(3 - embersLeft());
-  }
-
-  let toastTimer = null;
-  function toast(msg) {
-    const t = el('toast');
-    t.textContent = msg;
-    t.classList.add('show');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 2600);
-  }
-
-  function renderLevelList() {
-    const ol = el('level-list');
-    ol.innerHTML = '';
-    LEVELS.forEach(function (cfg, i) {
-      const li = document.createElement('li');
-      li.textContent = cfg.name + ' · ' + cfg.cols + '×' + cfg.rows;
-      if (i < state.levelIndex || state.finished) li.className = 'done';
-      else if (i === state.levelIndex) li.className = 'now';
-      ol.appendChild(li);
-    });
-  }
-
-  function toggleSound() {
-    Sound.on = !Sound.on;
-    el('btn-sound').textContent = Sound.on ? '🔊' : '🔇';
-  }
-
-  function togglePause() {
-    if (!state.started || state.finished) return;
-    state.paused = !state.paused;
-    if (state.paused) showPause();
-    else hideOverlay();
-  }
-
-  // ------------------------------------------------------------------ overlays
-  function showOverlay(html) {
-    const o = el('overlay');
-    o.innerHTML = html;
-    o.classList.remove('hidden');
-  }
-  function hideOverlay() { el('overlay').classList.add('hidden'); el('overlay').innerHTML = ''; }
-
-  function showTitle() {
+// Staged frames for screenshots: ?shot=title|play|exit|win renders a fixed
+// scene (no timer running) so captures are reproducible.
+function stageShot(kind) {
+  if (kind === 'title') {
+    startLevel(0);
+    game.phase = 'title';
     showOverlay(
-      '<h1>🏮 LANTERN MAZE</h1>' +
-      '<p class="big">A maze of light. Carry your lantern through the dark, ' +
-      'gather the <b>3 embers</b> on each level, and reach the golden portal.</p>' +
-      '<p>The map fills in as you explore — what your lantern has not touched stays dark. ' +
-      'Every run is timed and counted. Five mazes, one lantern.</p>' +
-      '<button id="btn-begin">Light the lantern</button>' +
-      '<p class="keys"><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move &nbsp;·&nbsp; click a lit cell to walk there</p>'
+      'Lantern Maze',
+      'Carry your lantern through five dark mazes.\n' +
+        'Gather 3 embers on each level to unlock the golden portal.\n' +
+        'The map fills in as you explore — every run is timed and counted.',
+      'Light the lantern',
     );
-    el('btn-begin').addEventListener('click', function () { Sound.ensure(); beginGame(); });
+    return;
   }
-
-  function beginGame() {
-    state.started = true;
-    hideOverlay();
-    startTimer();
-  }
-
-  function showHelp() {
-    const wasPaused = state.paused;
-    state.paused = true;
+  startLevel(kind === 'win' ? LEVELS.length - 1 : 1);
+  game.phase = 'playing';
+  game.startedAt = performance.now();
+  hideOverlay();
+  if (kind === 'play') {
+    // Stand on the first ember, mid-run, map half-filled.
+    const target = game.embers[0].cell;
+    const { parent } = bfs(game.maze, game.maze.at(0, 0));
+    for (const cell of pathTo(parent, target)) {
+      game.player = { x: cell.x, y: cell.y };
+      game.moves += 1;
+      lightAround();
+    }
+    collectEmber();
+    game.elapsedBefore = 47000;
+  } else if (kind === 'exit') {
+    for (const ember of game.embers) ember.taken = true;
+    const { parent } = bfs(game.maze, game.maze.at(0, 0));
+    for (const cell of pathTo(parent, game.portal)) {
+      game.player = { x: cell.x, y: cell.y };
+      game.moves += 1;
+      lightAround();
+    }
+    game.player = { x: game.portal.x - 1, y: game.portal.y };
+    if (game.maze.at(game.player.x, game.player.y).walls[1]) {
+      game.player = { x: game.portal.x, y: game.portal.y - 1 };
+    }
+    lightAround();
+    game.elapsedBefore = 96000;
+  } else if (kind === 'win') {
+    for (const cell of game.maze.cells) game.lit.add(cell.y * game.maze.cols + cell.x);
+    for (const ember of game.embers) ember.taken = true;
+    game.player = { x: game.portal.x, y: game.portal.y };
+    game.moves = 212;
+    game.totalMoves = 1048;
+    game.elapsedBefore = 754000;
+    game.phase = 'won';
     showOverlay(
-      '<h2>How to play</h2>' +
-      '<p>Move with the <b>arrow keys</b> or <b>W A S D</b>. ' +
-      'Click any lit cell and the lantern walks there by itself. ' +
-      'Your light only reaches a few cells — the map fills in as you go.</p>' +
-      '<p>Each level hides <b>3 embers</b> at dead ends. Collect them all to unlock ' +
-      'the golden portal, then step onto it to reach the next maze. ' +
-      'The clock and your move count run the whole way.</p>' +
-      '<p class="keys"><kbd>P</kbd> pause &nbsp; <kbd>R</kbd> restart level &nbsp; <kbd>M</kbd> sound</p>' +
-      '<button id="btn-close-help">Back to the maze</button>'
+      'All five mazes lit 🏮',
+      'You carried the lantern through every dark hall.\nTime 12:34 · 1048 moves total.',
+      'Walk it again',
     );
-    el('btn-close-help').addEventListener('click', function () {
-      hideOverlay();
-      state.paused = wasPaused && state.started;
-      if (state.paused) showPause();
-    });
   }
+  game.startedAt = performance.now();
+  updateHud(game.startedAt);
+}
 
-  function showPause() {
-    showOverlay(
-      '<h2>Paused</h2><p>The lantern waits. The clock waits with it.</p>' +
-      '<button id="btn-resume">Resume</button>'
-    );
-    el('btn-resume').addEventListener('click', function () { togglePause(); });
-  }
-
-  function showLevelComplete() {
-    const cfg = LEVELS[state.levelIndex];
-    showOverlay(
-      '<h2>✨ ' + cfg.name + ' — cleared!</h2>' +
-      '<p class="big">Time <b>' + fmtTime(state.seconds) + '</b> &nbsp;·&nbsp; Moves <b>' + state.moves + '</b> &nbsp;·&nbsp; Embers <b>3/3</b></p>' +
-      '<p>Next up: <b>' + LEVELS[state.levelIndex + 1].name + '</b> — ' +
-      LEVELS[state.levelIndex + 1].cols + '×' + LEVELS[state.levelIndex + 1].rows + ', darker and deeper.</p>' +
-      '<button id="btn-next">Enter the next maze</button>'
-    );
-    el('btn-next').addEventListener('click', nextLevel);
-  }
-
-  function showWin() {
-    showOverlay(
-      '<h1>🏮 ALL FIVE MAZES LIT</h1>' +
-      '<p class="big">Total time <b>' + fmtTime(state.totalSeconds) + '</b> &nbsp;·&nbsp; Total moves <b>' + state.totalMoves + '</b> &nbsp;·&nbsp; Embers <b>15/15</b></p>' +
-      '<p>The lantern never went out. Every corridor mapped, every ember gathered, every portal found.</p>' +
-      '<button id="btn-again">Play again — new mazes</button>'
-    );
-    el('btn-again').addEventListener('click', newMazes);
-  }
-
-  // ------------------------------------------------------------------ drawing
-  var board = el('board');
-  var bctx = board.getContext('2d');
-  var mini = el('minimap');
-  var mctx = mini.getContext('2d');
-
-  function cellCenter(cx, cy) {
-    return { x: state.ox + (cx + 0.5) * state.cell, y: state.oy + (cy + 0.5) * state.cell };
-  }
-
-  function draw(now) {
-    const t = (now || 0) / 1000;
-    bctx.clearRect(0, 0, 960, 640);
-    // Floor: explored cells glow faintly, visited trail a touch brighter.
-    for (let y = 0; y < state.rows; y++) {
-      for (let x = 0; x < state.cols; x++) {
-        if (!state.explored[y][x]) continue;
-        const px = state.ox + x * state.cell, py = state.oy + y * state.cell;
-        bctx.fillStyle = state.visited[y][x] ? '#2a3a75' : '#232f63';
-        bctx.fillRect(px + 1, py + 1, state.cell - 2, state.cell - 2);
-      }
-    }
-    // Walls of explored cells, drawn with a cold glow.
-    bctx.lineCap = 'round';
-    for (let y = 0; y < state.rows; y++) {
-      for (let x = 0; x < state.cols; x++) {
-        if (!state.explored[y][x]) continue;
-        const px = state.ox + x * state.cell, py = state.oy + y * state.cell;
-        const w = state.walls[y][x];
-        bctx.strokeStyle = '#46589f';
-        bctx.lineWidth = Math.max(3, state.cell * 0.16);
-        bctx.shadowColor = 'rgba(110, 140, 255, 0.6)';
-        bctx.shadowBlur = 8;
-        if (w & N) { line(px, py, px + state.cell, py); }
-        if (w & W) { line(px, py, px, py + state.cell); }
-        if (x === state.cols - 1 && (w & E)) { line(px + state.cell, py, px + state.cell, py + state.cell); }
-        if (y === state.rows - 1 && (w & S)) { line(px, py + state.cell, px + state.cell, py + state.cell); }
-      }
-    }
-    bctx.shadowBlur = 0;
-    // Embers.
-    for (const e of state.embers) {
-      if (e.taken || !state.explored[e.y][e.x]) continue;
-      const c = cellCenter(e.x, e.y);
-      const bob = Math.sin(t * 2.4 + e.x * 1.7 + e.y) * state.cell * 0.06;
-      const r = state.cell * 0.22;
-      const g = bctx.createRadialGradient(c.x, c.y + bob, 0, c.x, c.y + bob, r * 3.2);
-      g.addColorStop(0, 'rgba(255, 140, 66, 0.85)');
-      g.addColorStop(1, 'rgba(255, 140, 66, 0)');
-      bctx.fillStyle = g;
-      bctx.beginPath(); bctx.arc(c.x, c.y + bob, r * 3.2, 0, Math.PI * 2); bctx.fill();
-      bctx.fillStyle = '#ffb347';
-      bctx.beginPath(); bctx.arc(c.x, c.y + bob, r, 0, Math.PI * 2); bctx.fill();
-      bctx.fillStyle = '#fff3d6';
-      bctx.beginPath(); bctx.arc(c.x, c.y + bob, r * 0.45, 0, Math.PI * 2); bctx.fill();
-    }
-    // Exit portal.
-    if (state.explored[state.exit.y][state.exit.x]) {
-      const c = cellCenter(state.exit.x, state.exit.y);
-      const open = embersLeft() === 0;
-      const pulse = 1 + Math.sin(t * 3) * 0.08;
-      const R = state.cell * 0.42 * pulse;
-      const g = bctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, R * 2.4);
-      g.addColorStop(0, open ? 'rgba(255, 209, 102, 0.9)' : 'rgba(120, 140, 190, 0.5)');
-      g.addColorStop(1, 'rgba(255, 209, 102, 0)');
-      bctx.fillStyle = g;
-      bctx.beginPath(); bctx.arc(c.x, c.y, R * 2.4, 0, Math.PI * 2); bctx.fill();
-      bctx.strokeStyle = open ? '#ffd166' : '#5a6a9a';
-      bctx.lineWidth = 3;
-      bctx.beginPath(); bctx.arc(c.x, c.y, R, 0, Math.PI * 2); bctx.stroke();
-      bctx.beginPath(); bctx.arc(c.x, c.y, R * 0.55, 0, Math.PI * 2); bctx.stroke();
-      if (!open) {
-        bctx.strokeStyle = '#5a6a9a';
-        bctx.beginPath();
-        bctx.moveTo(c.x - R * 0.7, c.y - R * 0.7); bctx.lineTo(c.x + R * 0.7, c.y + R * 0.7);
-        bctx.moveTo(c.x + R * 0.7, c.y - R * 0.7); bctx.lineTo(c.x - R * 0.7, c.y + R * 0.7);
-        bctx.stroke();
-      }
-    }
-    // Player lantern with flickering glow.
-    const pc = { x: state.ox + (state.player.px + 0.5) * state.cell, y: state.oy + (state.player.py + 0.5) * state.cell };
-    const flick = 1 + Math.sin(t * 9.3) * 0.04 + Math.sin(t * 23.7) * 0.03;
-    const glowR = state.cell * 3.4 * flick;
-    const lg = bctx.createRadialGradient(pc.x, pc.y, 0, pc.x, pc.y, glowR);
-    lg.addColorStop(0, 'rgba(255, 200, 90, 0.38)');
-    lg.addColorStop(0.5, 'rgba(255, 180, 70, 0.13)');
-    lg.addColorStop(1, 'rgba(255, 180, 70, 0)');
-    bctx.fillStyle = lg;
-    bctx.beginPath(); bctx.arc(pc.x, pc.y, glowR, 0, Math.PI * 2); bctx.fill();
-    bctx.fillStyle = '#ffd166';
-    bctx.shadowColor = 'rgba(255, 190, 80, 0.9)';
-    bctx.shadowBlur = 16;
-    bctx.beginPath(); bctx.arc(pc.x, pc.y, state.cell * 0.26, 0, Math.PI * 2); bctx.fill();
-    bctx.shadowBlur = 0;
-    bctx.fillStyle = '#fff7dd';
-    bctx.beginPath(); bctx.arc(pc.x, pc.y, state.cell * 0.11, 0, Math.PI * 2); bctx.fill();
-    // Fog: unexplored cells stay dark, fading in softly just past the light's edge.
-    // Explored cells are never darkened — the maze stays readable once lit.
-    for (let y = 0; y < state.rows; y++) {
-      for (let x = 0; x < state.cols; x++) {
-        if (state.explored[y][x]) continue;
-        const dx = x - state.player.px, dy = y - state.player.py;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        const alpha = Math.min(0.93, 0.55 + (dist - REVEAL_RADIUS) * 0.18);
-        bctx.fillStyle = 'rgba(4, 6, 18, ' + alpha.toFixed(2) + ')';
-        bctx.fillRect(state.ox + x * state.cell, state.oy + y * state.cell, state.cell, state.cell);
-      }
-    }
-    drawMinimap();
-  }
-
-  function line(x1, y1, x2, y2) {
-    bctx.beginPath(); bctx.moveTo(x1, y1); bctx.lineTo(x2, y2); bctx.stroke();
-  }
-
-  function drawMinimap() {
-    const cw = 220 / state.cols, ch = 220 / state.rows;
-    mctx.clearRect(0, 0, 220, 220);
-    mctx.fillStyle = '#070b1d';
-    mctx.fillRect(0, 0, 220, 220);
-    for (let y = 0; y < state.rows; y++) {
-      for (let x = 0; x < state.cols; x++) {
-        if (!state.explored[y][x]) continue;
-        mctx.fillStyle = state.visited[y][x] ? '#3a4f9e' : '#22306b';
-        mctx.fillRect(x * cw, y * ch, Math.ceil(cw), Math.ceil(ch));
-      }
-    }
-    for (const e of state.embers) {
-      if (e.taken || !state.explored[e.y][e.x]) continue;
-      mctx.fillStyle = '#ff8c42';
-      mctx.beginPath(); mctx.arc((e.x + 0.5) * cw, (e.y + 0.5) * ch, 3, 0, Math.PI * 2); mctx.fill();
-    }
-    if (state.explored[state.exit.y][state.exit.x]) {
-      mctx.fillStyle = embersLeft() === 0 ? '#ffd166' : '#8fa0cc';
-      mctx.beginPath(); mctx.arc((state.exit.x + 0.5) * cw, (state.exit.y + 0.5) * ch, 4, 0, Math.PI * 2); mctx.fill();
-    }
-    mctx.fillStyle = '#ffd166';
-    mctx.beginPath(); mctx.arc((state.player.px + 0.5) * cw, (state.player.py + 0.5) * ch, 4.5, 0, Math.PI * 2); mctx.fill();
-    mctx.strokeStyle = 'rgba(255, 209, 102, 0.5)';
-    mctx.lineWidth = 1;
-    mctx.beginPath(); mctx.arc((state.player.px + 0.5) * cw, (state.player.py + 0.5) * ch, 7, 0, Math.PI * 2); mctx.stroke();
-  }
-
-  // ------------------------------------------------------------------ shots
-  // ?shot=title|play|exit|win stages a fixed frame for screenshots: real
-  // renders of this code, no animation, no timer.
-  function applyShot(kind) {
-    state.shot = kind;
-    if (kind === 'title') {
-      buildLevel(0);
-      showTitle();
-      return;
-    }
-    buildLevel(0);
-    state.started = true;
-    if (kind === 'play' || kind === 'exit') {
-      // Walk the lantern along the real solution path to a staged spot.
-      const res = bfs(state.cols, state.rows, state.walls, 0, 0);
-      const target = kind === 'play' ? state.embers[0] : state.exit;
-      const path = pathTo(res.prev, target.x, target.y);
-      // 'play' walks all the way onto the first ember; 'exit' stops beside the portal.
-      const steps = kind === 'play' ? path.length - 1 : Math.max(0, path.length - 2);
-      for (let i = 1; i <= steps && i < path.length; i++) {
-        const c = path[i];
-        state.player.x = c[0]; state.player.y = c[1];
-        state.player.px = c[0]; state.player.py = c[1];
-        state.visited[c[1]][c[0]] = true;
-        state.moves += 1;
-        reveal();
-      }
-      if (kind === 'play') {
-        state.seconds = 47;
-        const e = state.embers[0];
-        if (state.player.x === e.x && state.player.y === e.y) {
-          e.taken = true; state.totalEmbers = 1;
-        }
-      } else {
-        state.seconds = 151;
-        for (const e of state.embers) { e.taken = true; }
-        state.totalEmbers = 3;
-      }
-      updateHud();
-      return;
-    }
-    if (kind === 'win') {
-      buildLevel(4);
-      state.started = true;
-      state.finished = true;
-      state.totalSeconds = 582; state.totalMoves = 612; state.totalEmbers = 15;
-      // A finished-looking board: most of the last maze explored.
-      for (let y = 0; y < state.rows; y++) {
-        for (let x = 0; x < state.cols; x++) state.explored[y][x] = true;
-      }
-      state.player.x = state.exit.x; state.player.y = state.exit.y;
-      state.player.px = state.exit.x; state.player.py = state.exit.y;
-      for (const e of state.embers) { e.taken = true; }
-      state.seconds = 96; state.moves = 118; // this level's own run, for the HUD
-      updateHud();
-      showWin();
-    }
-  }
-
-  // ------------------------------------------------------------------ boot
-  function loop(now) {
-    if (!state.shot) draw(now);
-    if (!state.shot) requestAnimationFrame(loop);
-  }
-
-  function boot() {
-    const params = new URLSearchParams(window.location.search);
-    const shot = params.get('shot');
-    buildLevel(0);
-    showBest();
-    if (shot === 'title' || shot === 'play' || shot === 'exit' || shot === 'win') {
-      applyShot(shot);
-      draw(1234); // fixed time base: the frame is identical on every render
-      return;
-    }
-    showTitle();
-    window.addEventListener('keydown', onKey);
-    el('board').addEventListener('click', onClick);
-    el('btn-sound').addEventListener('click', toggleSound);
-    el('btn-help').addEventListener('click', function () { if (state.started) showHelp(); });
-    el('btn-restart').addEventListener('click', function () { if (state.started) restartLevel(); });
-    requestAnimationFrame(loop);
-  }
-
-  document.addEventListener('DOMContentLoaded', boot);
-})();
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot) {
+  stageShot(shot);
+} else {
+  startLevel(0);
+  game.phase = 'title';
+  showOverlay(
+    'Lantern Maze',
+    'Carry your lantern through five dark mazes.\n' +
+      'Gather 3 embers on each level to unlock the golden portal.\n' +
+      'The map fills in as you explore — every run is timed and counted.',
+    'Light the lantern',
+  );
+}
+requestAnimationFrame(frame);

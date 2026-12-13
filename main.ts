@@ -43,4 +43,4 @@ const caps: DossierCaps = {
 };
 
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-process.stdout.write(`lantern maze: packed game/, screenshots/ and dossier.json into ${out}\n`);
+process.stdout.write(`lantern maze: packed game/, screenshots/ and dossier.json into ${out} — light the lantern\n`);

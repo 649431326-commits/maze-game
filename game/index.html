@@ -3,48 +3,46 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lantern Maze — a maze of light</title>
+<title>Lantern Maze</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div id="app">
+<main id="wrap">
   <header id="hud">
-    <div class="brand"><span class="flame">&#128293;</span> LANTERN MAZE</div>
-    <div class="stats">
-      <span class="stat" title="Level">Level <b id="hud-level">1</b>/5</span>
-      <span class="stat" title="Time">&#9201; <b id="hud-time">00:00</b></span>
-      <span class="stat" title="Moves">&#8596; <b id="hud-moves">0</b> moves</span>
-      <span class="stat" title="Embers collected">&#128293; <b id="hud-embers">0</b>/3 embers</span>
-    </div>
-    <div class="actions">
-      <button id="btn-sound" title="Sound on/off">&#128266;</button>
-      <button id="btn-help" title="How to play">?</button>
-      <button id="btn-restart" title="Restart level">&#8635;</button>
-    </div>
+    <div class="brand">🏮 Lantern Maze</div>
+    <div class="stat"><span class="label">Level</span><span id="hud-level">1 / 5</span></div>
+    <div class="stat"><span class="label">Embers</span><span id="hud-embers">○ ○ ○</span></div>
+    <div class="stat"><span class="label">Moves</span><span id="hud-moves">0</span></div>
+    <div class="stat"><span class="label">Time</span><span id="hud-time">00:00</span></div>
+    <div class="stat dim"><span class="label">Best</span><span id="hud-best">—</span></div>
   </header>
-
-  <main id="stage">
-    <div id="board-wrap">
-      <canvas id="board" width="960" height="640"></canvas>
-      <div id="toast"></div>
-      <div id="overlay" class="hidden"></div>
-    </div>
+  <section id="stage">
+    <canvas id="board" width="960" height="640"></canvas>
     <aside id="side">
-      <h2>Map</h2>
       <canvas id="minimap" width="220" height="220"></canvas>
-      <p id="hint">Find <b>3 embers</b> to unlock the portal, then reach it.</p>
-      <h2>Levels</h2>
-      <ol id="level-list"></ol>
-      <h2>Best runs</h2>
-      <p id="best">No finished run yet. Your best time is saved on this computer.</p>
+      <p class="hint">The map fills in as your lantern lights the way.</p>
+      <p class="hint">Gather <b>3 embers</b> 🔥 to unlock the <b class="gold">golden portal</b>.</p>
+      <p class="keys">
+        <kbd>←↑↓→</kbd> / <kbd>WASD</kbd> move<br>
+        <kbd>click</kbd> walk there<br>
+        <kbd>P</kbd> pause · <kbd>R</kbd> restart · <kbd>M</kbd> sound
+      </p>
+      <div class="buttons">
+        <button id="btn-pause" type="button">Pause</button>
+        <button id="btn-restart" type="button">Restart level</button>
+        <button id="btn-sound" type="button">Sound: on</button>
+      </div>
     </aside>
-  </main>
-
-  <footer id="foot">
-    <span>Move: <kbd>&#8592;</kbd><kbd>&#8593;</kbd><kbd>&#8595;</kbd><kbd>&#8594;</kbd> or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> &middot; click a lit cell to walk there &middot; <kbd>P</kbd> pause &middot; <kbd>R</kbd> restart</span>
-    <span id="seed-note"></span>
-  </footer>
-</div>
+    <div id="overlay">
+      <div id="overlay-card">
+        <h1 id="overlay-title">Lantern Maze</h1>
+        <p id="overlay-text"></p>
+        <button id="overlay-btn" type="button">Light the lantern</button>
+      </div>
+    </div>
+  </section>
+  <footer>Five seeded mazes · fog of war · embers unlock the portal · every run timed and counted</footer>
+</main>
 <script src="app.js"></script>
 </body>
 </html>
